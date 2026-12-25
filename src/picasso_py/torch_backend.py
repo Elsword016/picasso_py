@@ -22,6 +22,9 @@ application:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
+import sys
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -43,8 +46,41 @@ if TYPE_CHECKING:
     from .core import IterationCallback, UnmixingResult, UpdateMode
 
 
+_WINDOWS_DLL_HANDLES: list[Any] = []
+_WINDOWS_DLL_PATHS_ADDED = False
+
+
+def _ensure_windows_conda_dll_paths() -> None:
+    """Register Conda / torch DLL directories on Windows (fixes unactivated Jupyter kernels)."""
+    global _WINDOWS_DLL_PATHS_ADDED
+    if _WINDOWS_DLL_PATHS_ADDED or sys.platform != "win32":
+        return
+    _WINDOWS_DLL_PATHS_ADDED = True
+
+    env_root = Path(sys.executable).resolve().parent
+    candidates = [
+        env_root / "Library" / "bin",
+        env_root / "DLLs",
+        env_root / "Lib" / "site-packages" / "torch" / "lib",
+    ]
+    cur_path = os.environ.get("PATH", "")
+    path_entries = cur_path.split(os.pathsep) if cur_path else []
+    for directory in candidates:
+        if directory.is_dir():
+            dir_str = str(directory)
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    _WINDOWS_DLL_HANDLES.append(os.add_dll_directory(dir_str))
+                except OSError:
+                    pass
+            if dir_str not in path_entries:
+                path_entries.insert(0, dir_str)
+    os.environ["PATH"] = os.pathsep.join(path_entries)
+
+
 def is_torch_available() -> bool:
     """Return ``True`` if PyTorch can be imported."""
+    _ensure_windows_conda_dll_paths()
     try:
         import torch  # noqa: F401
     except ImportError:
@@ -54,6 +90,7 @@ def is_torch_available() -> bool:
 
 def is_cuda_available() -> bool:
     """Return ``True`` if PyTorch is installed and a CUDA GPU is available."""
+    _ensure_windows_conda_dll_paths()
     try:
         import torch
     except ImportError:
@@ -62,12 +99,22 @@ def is_cuda_available() -> bool:
 
 
 def _require_torch() -> Any:
+    _ensure_windows_conda_dll_paths()
     try:
         import torch
+    except ModuleNotFoundError as exc:
+        if exc.name == "torch":
+            raise ImportError(
+                "PyTorch is required for the 'torch' and 'mine' backends. "
+                "Install PyTorch (with CUDA if using a GPU) or run with backend='numpy'."
+            ) from exc
+        raise
     except ImportError as exc:
         raise ImportError(
-            "PyTorch is required for the 'torch' and 'mine' backends. "
-            "Install PyTorch (with CUDA if using a GPU) or run with backend='numpy'."
+            f"PyTorch is installed, but failed to load native libraries ({exc}). "
+            "On Windows Conda + Jupyter/VS Code kernels, try restarting the kernel and "
+            "running `import torch` in Cell 1 before importing numpy/picasso_py, or launch "
+            "Jupyter from an activated Conda prompt (`conda activate <env>`)."
         ) from exc
     return torch
 
