@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "picasso-py"
+version = "0.2.0"
+description = "Standalone Python implementation of PICASSO blind spectral unmixing for N-channel 2D/3D fluorescence microscopy volumes (CPU & optional PyTorch GPU)."
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.10"
+authors = [
+    { name = "PICASSO Python Port Contributors" },
+]
+keywords = [
+    "fluorescence-microscopy",
+    "spectral-unmixing",
+    "blind-source-separation",
+    "mutual-information",
+    "bioimaging",
+    "picasso",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "tifffile>=2023.4.12",
+]
+
+[project.optional-dependencies]
+volumes = [
+    "h5py>=3.8",
+    "zarr>=2.16",
+]
+gpu = [
+    "torch>=2.1",
+]
+viz = [
+    "matplotlib>=3.7",
+]
+all = [
+    "h5py>=3.8",
+    "zarr>=2.16",
+    "torch>=2.1",
+    "matplotlib>=3.7",
+]
+dev = [
+    "h5py>=3.8",
+    "zarr>=2.16",
+    "matplotlib>=3.7",
+    "pytest>=8.0",
+    "pytest-cov>=4.0",
+]
+
+[project.urls]
+Paper = "https://doi.org/10.1038/s41467-022-30168-z"
+"Paper (PMC)" = "https://pmc.ncbi.nlm.nih.gov/articles/PMC9072354/"
+"Original MATLAB Code" = "https://github.com/NICALab/PICASSO"
+"Related Napari MINE Plugin" = "https://github.com/nygctech/PICASSO"
+
+[project.scripts]
+picasso-unmix = "picasso_py.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
