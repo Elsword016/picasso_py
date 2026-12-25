@@ -25,7 +25,7 @@ Blind unmixing of a single-excitation 3-channel mouse brain slice (`PV-CF488A`, 
 - **100% standalone pure Python core:** Depends only on `numpy`, `scipy`, and `tifffile` — no MATLAB runtime, no mandatory deep-learning framework, and no GUI dependency.
 - **Generalized $N$-channel 2D & 3D support:** Unmixes 2, 3, 4, …, $N$ channels in `(H, W, C)` / `(C, H, W)` or 3D `(Z, H, W, C)` / `(C, Z, H, W)` layouts, plus optional directed `(sink, source)` channel-pair subsets.
 - **Full-resolution output guaranteed:** Spatial/3D block binning is strictly an internal temporary step used only to estimate the $N \times N$ unmixing matrix (`UMM`); the unmixed output always retains your exact original voxel resolution.
-- **Exact lazy-binning speedup:** Exploits the linearity of block summation ($\operatorname{bin}(\mathbf{C}\mathbf{V}) = \mathbf{C}\operatorname{bin}(\mathbf{V})$) to evolve only the compact binned representation between non-negativity clamping checkpoints (~40× less full-volume memory traffic with exact `r = 1.0000` equivalence).
+- **Exact lazy-binning speedup:** Exploits the linearity of block summation ($\mathrm{bin}(\mathbf{C}\mathbf{V}) = \mathbf{C}\,\mathrm{bin}(\mathbf{V})$) to evolve only the compact binned representation between non-negativity clamping checkpoints (~40× less full-volume memory traffic with exact `r = 1.0000` equivalence).
 - **Out-of-core streaming for large 3D volumes (`unmix_volume`):** Processes Z-slabs with $O(1\text{ slab})$ peak RAM & VRAM across:
   - **Imaris (`.ims`):** Reads `/DataSet/ResolutionLevel <L>/TimePoint <T>/Channel <C>/Data`, strips Imaris chunk-boundary padding via `/DataSetInfo/Image`, and writes Imaris-compatible `.ims` outputs with `HistogramMin`/`HistogramMax` and preserved `/DataSetInfo` metadata.
   - **HDF5 (`.h5` / `.hdf5`):** Auto-detected or explicit dataset paths with chunked compressed read/write.
@@ -43,19 +43,27 @@ Blind unmixing of a single-excitation 3-channel mouse brain slice (`PV-CF488A`, 
 
 Given an $N$-channel mixed image or volume $\mathbf{X}^{(0)}$, PICASSO iteratively estimates pairwise spillover coefficients $\alpha_{i,j}^{(k)}$ by minimizing quantized Shannon mutual information $I(\cdot;\cdot)$ on spatially binned channels:
 
-$$\alpha_{i,j}^{(k)} = \arg\min_{\lambda}\; I\!\left(q\!\left(\operatorname{bin}\!\left(X_i^{(k)}\right) - \lambda\,\operatorname{bin}\!\left(X_j^{(k)}\right)\right);\; q\!\left(\operatorname{bin}\!\left(X_j^{(k)}\right)\right)\right)$$
+$$
+\alpha_{i,j}^{(k)} = \arg\min_{\lambda}\; I\!\left(q\!\left(\mathrm{bin}\!\left(X_i^{(k)}\right) - \lambda\,\mathrm{bin}\!\left(X_j^{(k)}\right)\right);\; q\!\left(\mathrm{bin}\!\left(X_j^{(k)}\right)\right)\right)
+$$
 
 and updates the channels and cumulative unmixing matrix $\mathbf{U}^{(k)}$ progressively with step size $\gamma$:
 
-$$\mathbf{C}^{(k)} = \mathbf{I}_N + \gamma \mathbf{A}^{(k)}, \qquad A^{(k)}_{i,j} = -\alpha^{(k)}_{i,j}\;\;(i \ne j),\quad A^{(k)}_{i,i} = 0$$
+$$
+\mathbf{C}^{(k)} = \mathbf{I}_N + \gamma \mathbf{A}^{(k)}, \qquad A^{(k)}_{i,j} = -\alpha^{(k)}_{i,j}\;\;(i \ne j),\quad A^{(k)}_{i,i} = 0
+$$
 
-$$\mathbf{X}^{(k+1)} = \mathbf{C}^{(k)} \mathbf{X}^{(k)}, \qquad \mathbf{U}^{(k+1)} = \mathbf{C}^{(k)} \mathbf{U}^{(k)}$$
+$$
+\mathbf{X}^{(k+1)} = \mathbf{C}^{(k)} \mathbf{X}^{(k)}, \qquad \mathbf{U}^{(k+1)} = \mathbf{C}^{(k)} \mathbf{U}^{(k)}
+$$
 
 with negativity-ratio damping (`0.9e-3` threshold), periodic non-negativity enforcement every 50 iterations, and final non-negativity clamping.
 
 With `backend="mine"`, mutual information is instead estimated continuously via the **Donsker–Varadhan variational lower bound** trained with a batched MLP $T_\theta$:
 
-$$I(X; Y) \ge \sup_{\theta}\Big(\mathbb{E}_{(x,y)\sim P_{XY}}[T_\theta(x, y)] - \log \mathbb{E}_{x\sim P_X,\, y\sim P_Y}\!\big[e^{T_\theta(x, y)}\big]\Big)$$
+$$
+I(X; Y) \ge \sup_{\theta}\Big(\mathbb{E}_{(x,y)\sim P_{XY}}[T_\theta(x, y)] - \log \mathbb{E}_{x\sim P_X,\, y\sim P_Y}\!\big[e^{T_\theta(x, y)}\big]\Big)
+$$
 
 ---
 
