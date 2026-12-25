@@ -166,3 +166,34 @@ def test_unmix_volume_hdf5_on_cuda(tmp_path: Path) -> None:
         out_arr = reader.read_slab()
     for c in range(3):
         assert _pearson_r(out_arr[c], pure3[c]) > 0.97
+
+
+@pytest.mark.parametrize("device", _devices_to_test())
+def test_pair_chunked_gpu_estimation_matches_unchunked(device: str) -> None:
+    from picasso_py.torch_backend import (
+        _estimate_alpha_matrix_all_pairs_gpu,
+        _precompute_all_channels_gpu,
+    )
+
+    rng = np.random.default_rng(99)
+    n_c, n_pix = 6, 1024
+    v = torch.as_tensor(rng.uniform(0.0, 1.0, size=(n_c, n_pix)), dtype=torch.float32, device=device)
+    pairs = [(i, j) for i in range(n_c) for j in range(n_c) if i != j]
+    s_idx = torch.tensor([p[0] for p in pairs], dtype=torch.long, device=device)
+    r_idx = torch.tensor([p[1] for p in pairs], dtype=torch.long, device=device)
+
+    idx_all, ent_all, k2 = _precompute_all_channels_gpu(v, q_n=32, torch=torch)
+    full = _estimate_alpha_matrix_all_pairs_gpu(
+        v, s_idx, r_idx, idx_all, ent_all, k2,
+        q_n=32, alpha_bounds=(-0.5, 0.5),
+        negativity_threshold=0.9e-3, negativity_damping=0.1,
+        torch=torch, max_cand_elems=10_000_000,
+    )
+    chunked = _estimate_alpha_matrix_all_pairs_gpu(
+        v, s_idx, r_idx, idx_all, ent_all, k2,
+        q_n=32, alpha_bounds=(-0.5, 0.5),
+        negativity_threshold=0.9e-3, negativity_damping=0.1,
+        torch=torch, max_cand_elems=200_000,  # forces pair_chunk = 3
+    )
+    torch.testing.assert_close(chunked, full)
+

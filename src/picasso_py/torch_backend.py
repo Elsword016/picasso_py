@@ -291,9 +291,14 @@ def _estimate_alpha_matrix_all_pairs_gpu(
     negativity_damping: float,
     torch: Any,
     grid_points: tuple[int, int, int] = (65, 33, 33),
+    max_cand_elems: int = 8_000_000,
 ) -> Any:
-    """Estimate all ``P`` spillover coefficients ``alpha`` simultaneously on GPU (zero syncs)."""
-    n_channels = v_binned_t.shape[0]
+    """Estimate all ``P`` spillover coefficients ``alpha`` on GPU with bounded VRAM.
+
+    Chunks over pairs *before* materializing the ``(pair_chunk, K, M)`` candidate
+    tensor so GPU memory stays bounded (~32-64 MB) even for large channel counts.
+    """
+    n_channels, n_pixels = v_binned_t.shape
     n_pairs = int(sink_idx_t.numel())
     device = v_binned_t.device
     dtype = v_binned_t.dtype
@@ -302,46 +307,68 @@ def _estimate_alpha_matrix_all_pairs_gpu(
     if n_pairs == 0:
         return alpha_mat
 
-    u1 = v_binned_t[sink_idx_t]  # (P, M)
-    u2 = v_binned_t[src_idx_t]   # (P, M)
-    src_bins = idx_all[src_idx_t]       # (P, M)
-    src_ents = entropies_all[src_idx_t] # (P,)
-
-    denom = torch.sqrt((u1 * u1).sum(dim=1) * (u2 * u2).sum(dim=1))
-    valid = (denom > 0.0) & torch.isfinite(denom)
-
     low, high = float(alpha_bounds[0]), float(alpha_bounds[1])
-    cur_low = torch.full((n_pairs,), low, dtype=dtype, device=device)
-    cur_high = torch.full((n_pairs,), high, dtype=dtype, device=device)
-    best_alpha = torch.zeros(n_pairs, dtype=dtype, device=device)
+    max_k = max(grid_points) if grid_points else 1
+    pair_chunk = max(1, min(n_pairs, max_cand_elems // max(1, max_k * n_pixels)))
 
-    if low == high:
-        best_alpha.fill_(low)
-    else:
-        for n_pts in grid_points:
-            t_grid = torch.linspace(0.0, 1.0, steps=n_pts, dtype=dtype, device=device)
-            lambdas = cur_low.unsqueeze(1) + (cur_high - cur_low).unsqueeze(1) * t_grid.unsqueeze(0)
-            candidates = u1.unsqueeze(1) - lambdas.unsqueeze(2) * u2.unsqueeze(1)
-            mi_vals = _batched_all_pairs_mi_gpu(
-                candidates, src_bins, src_ents, k2, q_n=q_n, torch=torch
-            )
-            best_idx = mi_vals.argmin(dim=1)
-            best_alpha = lambdas.gather(1, best_idx.unsqueeze(1)).squeeze(1)
+    for p_start in range(0, n_pairs, pair_chunk):
+        p_end = min(p_start + pair_chunk, n_pairs)
+        cur_p = p_end - p_start
+        s_idx = sink_idx_t[p_start:p_end]
+        r_idx = src_idx_t[p_start:p_end]
 
-            step = (cur_high - cur_low) / max(1, n_pts - 1)
-            cur_low = torch.clamp(best_alpha - step, min=low)
-            cur_high = torch.clamp(best_alpha + step, max=high)
+        u1 = v_binned_t[s_idx]          # (cur_p, M)
+        u2 = v_binned_t[r_idx]          # (cur_p, M)
+        src_bins = idx_all[r_idx]       # (cur_p, M)
+        src_ents = entropies_all[r_idx] # (cur_p,)
 
-    alpha = torch.where(valid, torch.clamp(best_alpha, min=low, max=high), torch.zeros_like(best_alpha))
+        denom = torch.sqrt((u1 * u1).sum(dim=1) * (u2 * u2).sum(dim=1))
+        valid = (denom > 0.0) & torch.isfinite(denom)
 
-    # Vectorized negativity guard across all P pairs on GPU
-    v1_bin = u1 - alpha.unsqueeze(1) * u2
-    total_l1 = v1_bin.abs().sum(dim=1)
-    neg_l1 = (-torch.clamp(v1_bin, max=0.0)).sum(dim=1)
-    neg_ratio = torch.where(total_l1 > 0.0, neg_l1 / total_l1.clamp_min(1e-12), torch.zeros_like(total_l1))
-    alpha = torch.where(neg_ratio > negativity_threshold, alpha * negativity_damping, alpha)
+        cur_low = torch.full((cur_p,), low, dtype=dtype, device=device)
+        cur_high = torch.full((cur_p,), high, dtype=dtype, device=device)
+        best_alpha = torch.zeros(cur_p, dtype=dtype, device=device)
 
-    alpha_mat[sink_idx_t, src_idx_t] = -alpha
+        if low == high:
+            best_alpha.fill_(low)
+        else:
+            for n_pts in grid_points:
+                t_grid = torch.linspace(0.0, 1.0, steps=n_pts, dtype=dtype, device=device)
+                lambdas = cur_low.unsqueeze(1) + (cur_high - cur_low).unsqueeze(1) * t_grid.unsqueeze(0)
+                candidates = u1.unsqueeze(1) - lambdas.unsqueeze(2) * u2.unsqueeze(1)
+                mi_vals = _batched_all_pairs_mi_gpu(
+                    candidates, src_bins, src_ents, k2, q_n=q_n, torch=torch
+                )
+                best_idx = mi_vals.argmin(dim=1)
+                best_alpha = lambdas.gather(1, best_idx.unsqueeze(1)).squeeze(1)
+
+                step = (cur_high - cur_low) / max(1, n_pts - 1)
+                cur_low = torch.clamp(best_alpha - step, min=low)
+                cur_high = torch.clamp(best_alpha + step, max=high)
+
+        alpha = torch.where(
+            valid,
+            torch.clamp(best_alpha, min=low, max=high),
+            torch.zeros_like(best_alpha),
+        )
+
+        # Vectorized negativity guard for this pair chunk on GPU
+        v1_bin = u1 - alpha.unsqueeze(1) * u2
+        total_l1 = v1_bin.abs().sum(dim=1)
+        neg_l1 = (-torch.clamp(v1_bin, max=0.0)).sum(dim=1)
+        neg_ratio = torch.where(
+            total_l1 > 0.0,
+            neg_l1 / total_l1.clamp_min(1e-12),
+            torch.zeros_like(total_l1),
+        )
+        alpha = torch.where(
+            neg_ratio > negativity_threshold,
+            alpha * negativity_damping,
+            alpha,
+        )
+
+        alpha_mat[s_idx, r_idx] = -alpha
+
     return alpha_mat
 
 
@@ -352,21 +379,29 @@ def _pairwise_mi_all_channels_gpu(
     k2: int,
     q_n: int,
     torch: Any,
+    max_cand_elems: int = 8_000_000,
 ) -> Any:
-    """Compute symmetric ``(N, N)`` pairwise MI matrix on GPU with a single batched call."""
-    n_channels = v_binned_t.shape[0]
+    """Compute symmetric ``(N, N)`` pairwise MI matrix on GPU with bounded VRAM."""
+    n_channels, n_pixels = v_binned_t.shape
     device = v_binned_t.device
     mi_mat = torch.diag(entropies_all)
     if n_channels < 2:
         return mi_mat
 
     i_idx, j_idx = torch.triu_indices(n_channels, n_channels, offset=1, device=device)
-    cands = v_binned_t[i_idx].unsqueeze(1)  # (U, 1, M)
-    vals = _batched_all_pairs_mi_gpu(
-        cands, idx_all[j_idx], entropies_all[j_idx], k2, q_n=q_n, torch=torch
-    ).squeeze(1)
-    mi_mat[i_idx, j_idx] = vals
-    mi_mat[j_idx, i_idx] = vals
+    n_upper = int(i_idx.numel())
+    pair_chunk = max(1, min(n_upper, max_cand_elems // max(1, n_pixels)))
+
+    for start in range(0, n_upper, pair_chunk):
+        end = min(start + pair_chunk, n_upper)
+        ii = i_idx[start:end]
+        jj = j_idx[start:end]
+        cands = v_binned_t[ii].unsqueeze(1)  # (cur, 1, M)
+        vals = _batched_all_pairs_mi_gpu(
+            cands, idx_all[jj], entropies_all[jj], k2, q_n=q_n, torch=torch
+        ).squeeze(1)
+        mi_mat[ii, jj] = vals
+        mi_mat[jj, ii] = vals
     return mi_mat
 
 

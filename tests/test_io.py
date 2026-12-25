@@ -89,3 +89,37 @@ def test_unmix_tiff_end_to_end(tmp_path: Path) -> None:
     saved = load_multichannel_tiff(out_path)
     assert saved.shape == (64, 64, 2)
     assert saved.dtype == np.uint16
+
+
+def test_load_and_save_4d_hyperstack_tiff(tmp_path: Path) -> None:
+    rng = np.random.default_rng(77)
+    vol = rng.uniform(0.0, 1.0, size=(6, 24, 28, 3)).astype(np.float32)  # (Z, H, W, C)
+    p = tmp_path / "hyperstack.tif"
+    save_multichannel_tiff(p, vol, channel_axis=-1, bit_depth=16)
+
+    loaded_cl = load_multichannel_tiff(p, channel_axis=-1)
+    assert loaded_cl.shape == (6, 24, 28, 3)
+    assert loaded_cl.dtype == np.uint16
+
+    loaded_cf = load_multichannel_tiff(p, channel_axis=0)
+    assert loaded_cf.shape == (3, 6, 24, 28)
+    np.testing.assert_array_equal(np.moveaxis(loaded_cf, 0, -1), loaded_cl)
+
+
+def test_load_unannotated_multipage_3d_tiff_with_n_channels(tmp_path: Path) -> None:
+    # Simulate an unannotated 12-page TIFF representing 4 Z-slices x 3 channels (ZCYX)
+    pages = np.arange(12 * 16 * 16, dtype=np.uint16).reshape(12, 16, 16)
+    p = tmp_path / "flat_zstack.tif"
+    with tifffile.TiffWriter(p) as w:
+        for i in range(12):
+            w.write(pages[i], photometric="minisblack")
+
+    vol_zcyx = load_multichannel_tiff(p, channel_axis=-1, n_channels=3, page_order="ZCYX")
+    assert vol_zcyx.shape == (4, 16, 16, 3)
+    np.testing.assert_array_equal(vol_zcyx[0, :, :, 1], pages[1])
+    np.testing.assert_array_equal(vol_zcyx[1, :, :, 0], pages[3])
+
+    vol_czyx = load_multichannel_tiff(p, channel_axis=0, n_channels=3, page_order="CZYX")
+    assert vol_czyx.shape == (3, 4, 16, 16)
+    np.testing.assert_array_equal(vol_czyx[1, 0], pages[4])
+

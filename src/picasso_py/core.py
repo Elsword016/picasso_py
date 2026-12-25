@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+import warnings
 
 import numpy as np
 from scipy.optimize import minimize
@@ -325,6 +326,17 @@ def picasso_unmix(
     n_channels = ch_first.shape[0]
     spatial_shape = ch_first.shape[1:]
 
+    if n_channels > 64:
+        warnings.warn(
+            f"picasso_unmix detected {n_channels} channels along channel_axis={channel_axis} "
+            f"(input shape={np.asarray(image).shape}). PICASSO computes pairwise MI across "
+            f"N*(N-1) = {n_channels * (n_channels - 1):,} channel pairs per iteration. "
+            f"If this is a channel-first array or a 3D Z-stack whose Z-slices were placed on "
+            f"axis {channel_axis}, pass the correct channel_axis or reshape to (Z, H, W, C) / (C, Z, H, W).",
+            UserWarning,
+            stacklevel=2,
+        )
+
     if not isinstance(q_n, (int, np.integer)) or q_n < 1:
         raise ValueError(f"q_n must be a positive integer, got {q_n!r}.")
     if not isinstance(max_iter, (int, np.integer)) or max_iter < 1:
@@ -560,6 +572,17 @@ def apply_unmixing_matrix(
     )
     n_channels = ch_first.shape[0]
     spatial_shape = ch_first.shape[1:]
+
+    if n_channels > 64:
+        warnings.warn(
+            f"picasso_unmix detected {n_channels} channels along channel_axis={channel_axis} "
+            f"(input shape={np.asarray(image).shape}). PICASSO computes pairwise MI across "
+            f"N*(N-1) = {n_channels * (n_channels - 1):,} channel pairs per iteration. "
+            f"If this is a channel-first array or a 3D Z-stack whose Z-slices were placed on "
+            f"axis {channel_axis}, pass the correct channel_axis or reshape to (Z, H, W, C) / (C, Z, H, W).",
+            UserWarning,
+            stacklevel=2,
+        )
     umm = np.asarray(unmixing_matrix, dtype=np.float64)
     if umm.shape != (n_channels, n_channels):
         raise ValueError(
