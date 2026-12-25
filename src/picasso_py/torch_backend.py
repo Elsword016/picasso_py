@@ -32,6 +32,7 @@ from .metrics import (
     pixel_bin,
     resolve_bin_factors,
 )
+from ._progress import make_progress
 from .preprocessing import (
     move_channel_axis_to_first,
     per_channel_norm,
@@ -422,6 +423,7 @@ def apply_unmixing_matrix_torch(
     output_dtype: np.dtype | type = np.float32,
     device: str = "auto",
     chunk_voxels: int = 4_194_304,
+    verbose: bool = False,
 ) -> np.ndarray:
     """Apply ``(N, N)`` unmixing matrix to a 2D or 3D array in GPU/CPU chunks."""
     torch = _require_torch()
@@ -446,7 +448,13 @@ def apply_unmixing_matrix_torch(
     flat_in = np.ascontiguousarray(ch_first).reshape(n_channels, n_voxels)
     flat_out = np.empty((n_channels, n_voxels), dtype=output_dtype)
 
-    with torch.no_grad():
+    n_chunks = (n_voxels + chunk_voxels - 1) // chunk_voxels
+    with torch.no_grad(), make_progress(
+        n_chunks,
+        desc=f"Applying UMM ({dev})",
+        enabled=verbose,
+        unit="chunk",
+    ) as pbar:
         for start in range(0, n_voxels, chunk_voxels):
             end = min(start + chunk_voxels, n_voxels)
             chunk = torch.as_tensor(flat_in[:, start:end], dtype=compute_dtype, device=dev)
@@ -454,6 +462,7 @@ def apply_unmixing_matrix_torch(
             if clamp_nonnegative:
                 res.clamp_(min=0.0)
             flat_out[:, start:end] = res.cpu().numpy().astype(output_dtype, copy=False)
+            pbar.update(1)
 
     return restore_channel_axis(flat_out.reshape(n_channels, *spatial_shape), norm_axis)
 
@@ -524,108 +533,121 @@ def picasso_unmix_torch(
 
         converged = False
         completed_iters = 0
+        off_diag_t = ~torch.eye(n_channels, dtype=torch.bool, device=dev)
 
-        for it in range(max_iter):
-            if verbose and (it == 0 or (it + 1) % 25 == 0 or it + 1 == max_iter):
-                print(f"[torch/{dev}] {it + 1} | {max_iter}th iteration is running...")
-
-            if use_lazy:
-                v_binned_t = block_umm_t @ b_checkpoint_t
-            else:
-                v_binned_t = torch.as_tensor(
-                    pixel_bin(v_host, factors).reshape(n_channels, -1),
-                    dtype=work_dtype,
-                    device=dev,
-                )
-
-            idx_all, ent_all, k2 = _precompute_all_channels_gpu(v_binned_t, q_n=q_n, torch=torch)
-
-            if pairwise_mi_t is not None:
-                pairwise_mi_t[it] = _pairwise_mi_all_channels_gpu(
-                    v_binned_t, idx_all, ent_all, k2, q_n=q_n, torch=torch
-                )
-
-            alpha_mat_t = _estimate_alpha_matrix_all_pairs_gpu(
-                v_binned_t,
-                sink_idx_t,
-                src_idx_t,
-                idx_all,
-                ent_all,
-                k2,
-                q_n=q_n,
-                alpha_bounds=alpha_bounds,
-                negativity_threshold=negativity_threshold,
-                negativity_damping=negativity_damping,
-                torch=torch,
-            )
-
-            c_umm_t = identity_t + float(step_size) * alpha_mat_t
-            umm_t = c_umm_t @ umm_t
-            step_matrices_t[it] = c_umm_t
-            cur_max_t = alpha_mat_t.abs().max()
-            max_alpha_t[it] = cur_max_t
-
-            is_clamp_step = clamp_interval is not None and (it % clamp_interval == 0)
-
-            if use_lazy:
-                block_umm_t = c_umm_t @ block_umm_t
-                if is_clamp_step:
-                    block_np = block_umm_t.cpu().numpy().astype(np.float64)
-                    v_host = apply_unmixing_matrix_torch(
-                        v_host,
-                        block_np,
-                        clamp_nonnegative=False,
-                        channel_axis=0,
-                        output_dtype=v_host.dtype,
-                        device=str(dev),
-                    )
-                    for c in range(n_channels):
-                        neg_ratios_t[it, c] = negativity_ratio(v_host[c])
-                    np.maximum(v_host, 0.0, out=v_host)
-                    block_umm_t = identity_t.clone()
-                    b_checkpoint_t = torch.as_tensor(
+        with make_progress(
+            max_iter,
+            desc=f"PICASSO (torch/{dev}, {n_channels}ch)",
+            enabled=verbose,
+            unit="it",
+        ) as pbar:
+            for it in range(max_iter):
+                if use_lazy:
+                    v_binned_t = block_umm_t @ b_checkpoint_t
+                else:
+                    v_binned_t = torch.as_tensor(
                         pixel_bin(v_host, factors).reshape(n_channels, -1),
                         dtype=work_dtype,
                         device=dev,
                     )
-                else:
-                    v_bin_next = block_umm_t @ b_checkpoint_t
-                    neg_ratios_t[it] = _negativity_ratio_vec_torch(v_bin_next, torch)
-            else:
-                c_umm_np = c_umm_t.cpu().numpy().astype(np.float64)
-                if update_mode == "simultaneous":
-                    v_host = apply_unmixing_matrix_torch(
-                        v_host,
-                        c_umm_np,
-                        clamp_nonnegative=False,
-                        channel_axis=0,
-                        output_dtype=v_host.dtype,
-                        device=str(dev),
+
+                idx_all, ent_all, k2 = _precompute_all_channels_gpu(v_binned_t, q_n=q_n, torch=torch)
+
+                if pairwise_mi_t is not None:
+                    pairwise_mi_t[it] = _pairwise_mi_all_channels_gpu(
+                        v_binned_t, idx_all, ent_all, k2, q_n=q_n, torch=torch
                     )
+
+                alpha_mat_t = _estimate_alpha_matrix_all_pairs_gpu(
+                    v_binned_t,
+                    sink_idx_t,
+                    src_idx_t,
+                    idx_all,
+                    ent_all,
+                    k2,
+                    q_n=q_n,
+                    alpha_bounds=alpha_bounds,
+                    negativity_threshold=negativity_threshold,
+                    negativity_damping=negativity_damping,
+                    torch=torch,
+                )
+
+                c_umm_t = identity_t + float(step_size) * alpha_mat_t
+                umm_t = c_umm_t @ umm_t
+                step_matrices_t[it] = c_umm_t
+                cur_max_t = alpha_mat_t.abs().max()
+                max_alpha_t[it] = cur_max_t
+
+                is_clamp_step = clamp_interval is not None and (it % clamp_interval == 0)
+
+                if use_lazy:
+                    block_umm_t = c_umm_t @ block_umm_t
+                    if is_clamp_step:
+                        block_np = block_umm_t.cpu().numpy().astype(np.float64)
+                        v_host = apply_unmixing_matrix_torch(
+                            v_host,
+                            block_np,
+                            clamp_nonnegative=False,
+                            channel_axis=0,
+                            output_dtype=v_host.dtype,
+                            device=str(dev),
+                        )
+                        for c in range(n_channels):
+                            neg_ratios_t[it, c] = negativity_ratio(v_host[c])
+                        np.maximum(v_host, 0.0, out=v_host)
+                        block_umm_t = identity_t.clone()
+                        b_checkpoint_t = torch.as_tensor(
+                            pixel_bin(v_host, factors).reshape(n_channels, -1),
+                            dtype=work_dtype,
+                            device=dev,
+                        )
+                    else:
+                        v_bin_next = block_umm_t @ b_checkpoint_t
+                        neg_ratios_t[it] = _negativity_ratio_vec_torch(v_bin_next, torch)
                 else:
-                    for i in range(n_channels):
-                        acc = np.zeros(spatial_shape, dtype=np.float64)
-                        for j in range(n_channels):
-                            acc += c_umm_np[i, j] * v_host[j]
-                        v_host[i] = acc.astype(v_host.dtype, copy=False)
+                    c_umm_np = c_umm_t.cpu().numpy().astype(np.float64)
+                    if update_mode == "simultaneous":
+                        v_host = apply_unmixing_matrix_torch(
+                            v_host,
+                            c_umm_np,
+                            clamp_nonnegative=False,
+                            channel_axis=0,
+                            output_dtype=v_host.dtype,
+                            device=str(dev),
+                        )
+                    else:
+                        for i in range(n_channels):
+                            acc = np.zeros(spatial_shape, dtype=np.float64)
+                            for j in range(n_channels):
+                                acc += c_umm_np[i, j] * v_host[j]
+                            v_host[i] = acc.astype(v_host.dtype, copy=False)
 
-                if callback is not None:
-                    monitor_image = per_channel_norm(v_host, channel_axis=0)
-                    for c in range(n_channels):
-                        neg_ratios_t[it, c] = negativity_ratio(monitor_image[c])
-                    callback(it, monitor_image, c_umm_np)
-                else:
-                    for c in range(n_channels):
-                        neg_ratios_t[it, c] = negativity_ratio(v_host[c])
+                    if callback is not None:
+                        monitor_image = per_channel_norm(v_host, channel_axis=0)
+                        for c in range(n_channels):
+                            neg_ratios_t[it, c] = negativity_ratio(monitor_image[c])
+                        callback(it, monitor_image, c_umm_np)
+                    else:
+                        for c in range(n_channels):
+                            neg_ratios_t[it, c] = negativity_ratio(v_host[c])
 
-                if is_clamp_step:
-                    np.maximum(v_host, 0.0, out=v_host)
+                    if is_clamp_step:
+                        np.maximum(v_host, 0.0, out=v_host)
 
-            completed_iters = it + 1
+                completed_iters = it + 1
 
-            if tol is not None and float(cur_max_t.item()) < tol:
-                converged = True
-                break
+                if verbose:
+                    # Update postfix every 5 iterations (and first/last) to avoid extra GPU syncs
+                    if it == 0 or (it + 1) % 5 == 0 or (it + 1) == max_iter:
+                        postfix: dict[str, Any] = {"max_alpha": float(cur_max_t.item())}
+                        if pairwise_mi_t is not None:
+                            postfix["MI"] = float(pairwise_mi_t[it][off_diag_t].mean().item())
+                        pbar.set_postfix(postfix)
+                    pbar.update(1)
+
+                if tol is not None and float(cur_max_t.item()) < tol:
+                    converged = True
+                    break
 
         # Final materialization & non-negativity enforcement
         if use_lazy:
@@ -805,83 +827,95 @@ def estimate_umm_mine(
             pairwise_mi_t[0] = last_mi
 
     prev_umm_t = identity_t.clone()
+    off_diag_t = ~torch.eye(n_channels, dtype=torch.bool, device=dev)
 
-    for it in range(max_iter):
-        if verbose and (it == 0 or (it + 1) % 25 == 0 or it + 1 == max_iter):
-            print(f"[mine/{dev}] {it + 1} | {max_iter}th iteration is running...")
+    with make_progress(
+        max_iter,
+        desc=f"PICASSO (mine/{dev}, {n_channels}ch)",
+        enabled=verbose,
+        unit="it",
+    ) as pbar:
+        for it in range(max_iter):
+            for _ in range(critic_steps):
+                if eff_batch < pool_size:
+                    b_idx = torch.randint(0, pool_size, (eff_batch,), device=dev)
+                    x_batch = pool[:, b_idx]
+                else:
+                    x_batch = pool
 
-        for _ in range(critic_steps):
+                with torch.no_grad():
+                    v_batch = _build_umm_tensor(alpha_vec) @ x_batch
+                    v_sink = _standardize(v_batch[sink_idx])
+                    v_src = _standardize(v_batch[src_idx])
+                    perm = torch.randperm(eff_batch, device=dev)
+                    xy_joint = torch.stack([v_sink, v_src], dim=-1)
+                    xy_marg = torch.stack([v_sink, v_src[:, perm]], dim=-1)
+
+                t_joint = critic.forward(xy_joint)
+                t_marg = critic.forward(xy_marg)
+
+                et = torch.exp(t_marg).mean(dim=1)
+                with torch.no_grad():
+                    ema_et = ema_decay * ema_et + (1.0 - ema_decay) * et.detach()
+                loss_critic = -(t_joint.mean(dim=1) - (et / ema_et.clamp_min(1e-6))).mean()
+
+                opt_critic.zero_grad(set_to_none=True)
+                loss_critic.backward()
+                opt_critic.step()
+
             if eff_batch < pool_size:
                 b_idx = torch.randint(0, pool_size, (eff_batch,), device=dev)
                 x_batch = pool[:, b_idx]
             else:
                 x_batch = pool
 
-            with torch.no_grad():
-                v_batch = _build_umm_tensor(alpha_vec) @ x_batch
-                v_sink = _standardize(v_batch[sink_idx])
-                v_src = _standardize(v_batch[src_idx])
-                perm = torch.randperm(eff_batch, device=dev)
-                xy_joint = torch.stack([v_sink, v_src], dim=-1)
-                xy_marg = torch.stack([v_sink, v_src[:, perm]], dim=-1)
+            v_batch = _build_umm_tensor(alpha_vec) @ x_batch
+            v_sink_raw = v_batch[sink_idx]
+            v_src_det = v_batch[src_idx].detach()
+
+            v_sink_std = _standardize(v_sink_raw)
+            v_src_std = _standardize(v_src_det)
+            perm = torch.randperm(eff_batch, device=dev)
+            xy_joint = torch.stack([v_sink_std, v_src_std], dim=-1)
+            xy_marg = torch.stack([v_sink_std, v_src_std[:, perm]], dim=-1)
 
             t_joint = critic.forward(xy_joint)
             t_marg = critic.forward(xy_marg)
+            mi_loss = (t_joint.mean(dim=1) - torch.log(torch.exp(t_marg).mean(dim=1).clamp_min(1e-6))).mean()
 
-            et = torch.exp(t_marg).mean(dim=1)
+            neg_l1 = torch.relu(-v_sink_raw).sum(dim=1) / (v_sink_raw.abs().sum(dim=1).clamp_min(1e-6))
+            neg_loss = negativity_weight * torch.relu(neg_l1 - 0.9e-3).mean()
+
+            total_loss = mi_loss + neg_loss
+            opt_alpha.zero_grad(set_to_none=True)
+            total_loss.backward()
+            opt_alpha.step()
+
             with torch.no_grad():
-                ema_et = ema_decay * ema_et + (1.0 - ema_decay) * et.detach()
-            loss_critic = -(t_joint.mean(dim=1) - (et / ema_et.clamp_min(1e-6))).mean()
+                alpha_vec.clamp_(low, high)
+                cur_umm_t = _build_umm_tensor(alpha_vec)
+                delta_t = cur_umm_t - prev_umm_t
+                step_matrices_t[it] = identity_t + delta_t
+                max_alpha_t[it] = delta_t.abs().max()
+                prev_umm_t = cur_umm_t
 
-            opt_critic.zero_grad(set_to_none=True)
-            loss_critic.backward()
-            opt_critic.step()
+                v_eval = cur_umm_t @ pool
+                neg_ratios_t[it] = _negativity_ratio_vec_torch(v_eval, torch)
 
-        if eff_batch < pool_size:
-            b_idx = torch.randint(0, pool_size, (eff_batch,), device=dev)
-            x_batch = pool[:, b_idx]
-        else:
-            x_batch = pool
+                if pairwise_mi_t is not None:
+                    if (it + 1) % max(1, mi_eval_interval) == 0 or (it + 1) == max_iter:
+                        v_pos = torch.clamp(v_eval, min=0.0)
+                        idx_i, ent_i, k2_i = _precompute_all_channels_gpu(v_pos, q_n=q_n, torch=torch)
+                        last_mi = _pairwise_mi_all_channels_gpu(v_pos, idx_i, ent_i, k2_i, q_n=q_n, torch=torch)
+                    pairwise_mi_t[it + 1] = last_mi
 
-        v_batch = _build_umm_tensor(alpha_vec) @ x_batch
-        v_sink_raw = v_batch[sink_idx]
-        v_src_det = v_batch[src_idx].detach()
-
-        v_sink_std = _standardize(v_sink_raw)
-        v_src_std = _standardize(v_src_det)
-        perm = torch.randperm(eff_batch, device=dev)
-        xy_joint = torch.stack([v_sink_std, v_src_std], dim=-1)
-        xy_marg = torch.stack([v_sink_std, v_src_std[:, perm]], dim=-1)
-
-        t_joint = critic.forward(xy_joint)
-        t_marg = critic.forward(xy_marg)
-        mi_loss = (t_joint.mean(dim=1) - torch.log(torch.exp(t_marg).mean(dim=1).clamp_min(1e-6))).mean()
-
-        neg_l1 = torch.relu(-v_sink_raw).sum(dim=1) / (v_sink_raw.abs().sum(dim=1).clamp_min(1e-6))
-        neg_loss = negativity_weight * torch.relu(neg_l1 - 0.9e-3).mean()
-
-        total_loss = mi_loss + neg_loss
-        opt_alpha.zero_grad(set_to_none=True)
-        total_loss.backward()
-        opt_alpha.step()
-
-        with torch.no_grad():
-            alpha_vec.clamp_(low, high)
-            cur_umm_t = _build_umm_tensor(alpha_vec)
-            delta_t = cur_umm_t - prev_umm_t
-            step_matrices_t[it] = identity_t + delta_t
-            max_alpha_t[it] = delta_t.abs().max()
-            prev_umm_t = cur_umm_t
-
-            v_eval = cur_umm_t @ pool
-            neg_ratios_t[it] = _negativity_ratio_vec_torch(v_eval, torch)
-
-            if pairwise_mi_t is not None:
-                if (it + 1) % max(1, mi_eval_interval) == 0 or (it + 1) == max_iter:
-                    v_pos = torch.clamp(v_eval, min=0.0)
-                    idx_i, ent_i, k2_i = _precompute_all_channels_gpu(v_pos, q_n=q_n, torch=torch)
-                    last_mi = _pairwise_mi_all_channels_gpu(v_pos, idx_i, ent_i, k2_i, q_n=q_n, torch=torch)
-                pairwise_mi_t[it + 1] = last_mi
+                if verbose:
+                    if it == 0 or (it + 1) % 5 == 0 or (it + 1) == max_iter:
+                        postfix: dict[str, Any] = {"loss": float(total_loss.item())}
+                        if pairwise_mi_t is not None:
+                            postfix["MI"] = float(last_mi[off_diag_t].mean().item())
+                        pbar.set_postfix(postfix)
+                    pbar.update(1)
 
     with torch.no_grad():
         final_umm = _build_umm_tensor(alpha_vec).cpu().numpy().astype(np.float64)

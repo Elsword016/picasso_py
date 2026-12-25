@@ -56,11 +56,13 @@ all = [
     "zarr>=2.16",
     "torch>=2.1",
     "matplotlib>=3.7",
+    "tqdm>=4.65",
 ]
 dev = [
     "h5py>=3.8",
     "zarr>=2.16",
     "matplotlib>=3.7",
+    "tqdm>=4.65",
     "pytest>=8.0",
     "pytest-cov>=4.0",
 ]

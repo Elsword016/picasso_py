@@ -219,3 +219,26 @@ def test_validation_errors() -> None:
         picasso_unmix(dummy, pairs=[(0, 5)])
     with pytest.raises(ValueError, match="bin_factor"):
         picasso_unmix(dummy, bin_factor=64)
+
+
+def test_verbose_progress_bar_and_fallback() -> None:
+    from picasso_py._progress import _FallbackProgress
+
+    pure = _make_synthetic_fluorophores(2, height=64, width=64, seed=91)
+    mixed = np.moveaxis(
+        (np.array([[1.0, 0.3], [0.2, 1.0]]) @ pure.reshape(2, -1)).reshape(2, 64, 64),
+        0,
+        -1,
+    ).astype(np.float32)
+
+    res = picasso_unmix(mixed, bin_factor=4, max_iter=5, verbose=True)
+    assert res.log.iterations == 5
+
+    out = apply_unmixing_matrix(mixed, res.unmixing_matrix, progress=True, chunk_voxels=1024)
+    assert out.shape == mixed.shape
+
+    with _FallbackProgress(total=4, desc="Test", unit="it") as fb:
+        for i in range(4):
+            fb.set_postfix(mi=0.5 / (i + 1))
+            fb.update(1)
+

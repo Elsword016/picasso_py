@@ -21,6 +21,7 @@ from typing import Any, Literal
 import numpy as np
 
 from .core import BackendName, UnmixingResult, apply_unmixing_matrix, picasso_unmix, resolve_backend
+from ._progress import make_progress
 from .io import load_multichannel_tiff, save_multichannel_tiff
 from .metrics import BinFactor, pixel_bin, resolve_bin_factors
 from .preprocessing import matlab_prctile, move_channel_axis_to_first
@@ -843,6 +844,7 @@ def unmix_volume(
     compression: str | None = "lzf",
     mine_kwargs: dict[str, Any] | None = None,
     verbose: bool = False,
+    progress: bool | None = None,
 ) -> UnmixingResult:
     """Out-of-core streaming PICASSO unmixing for large 2D/3D volumes.
 
@@ -882,6 +884,7 @@ def unmix_volume(
         raise ValueError(f"bg_percentile must be within [0, 100], got {bg_percentile}.")
 
     resolved_backend = resolve_backend(backend, device=device)
+    show_progress = verbose if progress is None else bool(progress)
     apply_backend: Literal["numpy", "torch"] = (
         "torch" if resolved_backend in ("torch", "mine") else "numpy"
     )
@@ -926,30 +929,37 @@ def unmix_volume(
             max_samples_per_slab = max(1024, 200_000 // max(1, (z_total + eff_chunk_z - 1) // eff_chunk_z))
             zb_cursor = 0
 
-            for z0 in range(0, z_total, eff_chunk_z):
-                z1 = min(z0 + eff_chunk_z, z_total)
-                slab = reader.read_slab(z0, z1).astype(np.float64, copy=False)
-                for c in range(n_channels):
-                    c_min = float(np.min(slab[c]))
-                    c_max = float(np.max(slab[c]))
-                    if c_min < ch_min[c]:
-                        ch_min[c] = c_min
-                    if c_max > ch_max[c]:
-                        ch_max[c] = c_max
-                    if bg_percentile > 0.0:
-                        flat_c = slab[c].ravel()
-                        if flat_c.size > max_samples_per_slab:
-                            idx = rng.choice(flat_c.size, size=max_samples_per_slab, replace=False)
-                            reservoir_samples[c].append(flat_c[idx])
-                        else:
-                            reservoir_samples[c].append(flat_c)
+            with make_progress(
+                z_total,
+                desc="Pass 1/3: Binning & stats",
+                enabled=show_progress,
+                unit="slice",
+            ) as pbar:
+                for z0 in range(0, z_total, eff_chunk_z):
+                    z1 = min(z0 + eff_chunk_z, z_total)
+                    slab = reader.read_slab(z0, z1).astype(np.float64, copy=False)
+                    for c in range(n_channels):
+                        c_min = float(np.min(slab[c]))
+                        c_max = float(np.max(slab[c]))
+                        if c_min < ch_min[c]:
+                            ch_min[c] = c_min
+                        if c_max > ch_max[c]:
+                            ch_max[c] = c_max
+                        if bg_percentile > 0.0:
+                            flat_c = slab[c].ravel()
+                            if flat_c.size > max_samples_per_slab:
+                                idx = rng.choice(flat_c.size, size=max_samples_per_slab, replace=False)
+                                reservoir_samples[c].append(flat_c[idx])
+                            else:
+                                reservoir_samples[c].append(flat_c)
 
-                valid_z = ((z1 - z0) // bz) * bz
-                if valid_z > 0 and zb_cursor < zb_total:
-                    slab_binned = pixel_bin(slab[:, :valid_z, :, :], factors)
-                    n_zb = min(slab_binned.shape[1], zb_total - zb_cursor)
-                    binned_raw[:, zb_cursor : zb_cursor + n_zb, :, :] = slab_binned[:, :n_zb, :, :]
-                    zb_cursor += n_zb
+                    valid_z = ((z1 - z0) // bz) * bz
+                    if valid_z > 0 and zb_cursor < zb_total:
+                        slab_binned = pixel_bin(slab[:, :valid_z, :, :], factors)
+                        n_zb = min(slab_binned.shape[1], zb_total - zb_cursor)
+                        binned_raw[:, zb_cursor : zb_cursor + n_zb, :, :] = slab_binned[:, :n_zb, :, :]
+                        zb_cursor += n_zb
+                    pbar.update(z1 - z0)
 
         # Compute per-channel normalization scale & background level
         scales = np.where(normalize_input & (ch_max > 0.0), ch_max, 1.0)
@@ -981,18 +991,26 @@ def unmix_volume(
             else:
                 binned_pre = np.zeros_like(binned_raw)
                 zb_cursor = 0
-                for z0 in range(0, spatial_shape[0], eff_chunk_z):
-                    z1 = min(z0 + eff_chunk_z, spatial_shape[0])
-                    valid_z = ((z1 - z0) // factors[0]) * factors[0]
-                    if valid_z <= 0 or zb_cursor >= binned_pre.shape[1]:
-                        continue
-                    slab = reader.read_slab(z0, z0 + valid_z).astype(np.float64, copy=False)
-                    for c in range(n_channels):
-                        slab[c] = np.maximum((slab[c] / scales[c]) - bg_levels[c], 0.0)
-                    sb = pixel_bin(slab, factors)
-                    n_zb = min(sb.shape[1], binned_pre.shape[1] - zb_cursor)
-                    binned_pre[:, zb_cursor : zb_cursor + n_zb, :, :] = sb[:, :n_zb, :, :]
-                    zb_cursor += n_zb
+                with make_progress(
+                    spatial_shape[0],
+                    desc="Pass 1b/3: Background-subtracted binning",
+                    enabled=show_progress,
+                    unit="slice",
+                ) as pbar:
+                    for z0 in range(0, spatial_shape[0], eff_chunk_z):
+                        z1 = min(z0 + eff_chunk_z, spatial_shape[0])
+                        valid_z = ((z1 - z0) // factors[0]) * factors[0]
+                        if valid_z <= 0 or zb_cursor >= binned_pre.shape[1]:
+                            pbar.update(z1 - z0)
+                            continue
+                        slab = reader.read_slab(z0, z0 + valid_z).astype(np.float64, copy=False)
+                        for c in range(n_channels):
+                            slab[c] = np.maximum((slab[c] / scales[c]) - bg_levels[c], 0.0)
+                        sb = pixel_bin(slab, factors)
+                        n_zb = min(sb.shape[1], binned_pre.shape[1] - zb_cursor)
+                        binned_pre[:, zb_cursor : zb_cursor + n_zb, :, :] = sb[:, :n_zb, :, :]
+                        zb_cursor += n_zb
+                        pbar.update(z1 - z0)
 
         # ---- Stage 2: Fit (C, C) unmixing matrix on compact binned volume ----
         unit_bin = (1,) * len(spatial_shape)
@@ -1009,7 +1027,7 @@ def unmix_volume(
             pairs=pairs,
             track_mi=True,
             output_dtype=np.float32,
-            verbose=verbose,
+            verbose=show_progress,
             backend=resolved_backend,
             device=device,
             lazy_binning=True,
@@ -1033,19 +1051,26 @@ def unmix_volume(
                 for c in range(n_channels):
                     out_ch_max[c] = float(np.max(unm_slab[c]))
             else:
-                for z0 in range(0, spatial_shape[0], eff_chunk_z):
-                    z1 = min(z0 + eff_chunk_z, spatial_shape[0])
-                    slab = reader.read_slab(z0, z1).astype(np.float64, copy=False)
-                    for c in range(n_channels):
-                        slab[c] = np.maximum((slab[c] / scales[c]) - bg_levels[c], 0.0)
-                    unm_slab = apply_unmixing_matrix(
-                        slab, umm, clamp_nonnegative=True, channel_axis=0,
-                        output_dtype=np.float32, backend=apply_backend, device=device,
-                    )
-                    for c in range(n_channels):
-                        m = float(np.max(unm_slab[c]))
-                        if m > out_ch_max[c]:
-                            out_ch_max[c] = m
+                with make_progress(
+                    spatial_shape[0],
+                    desc="Pass 3a/3: Scanning output range",
+                    enabled=show_progress,
+                    unit="slice",
+                ) as pbar:
+                    for z0 in range(0, spatial_shape[0], eff_chunk_z):
+                        z1 = min(z0 + eff_chunk_z, spatial_shape[0])
+                        slab = reader.read_slab(z0, z1).astype(np.float64, copy=False)
+                        for c in range(n_channels):
+                            slab[c] = np.maximum((slab[c] / scales[c]) - bg_levels[c], 0.0)
+                        unm_slab = apply_unmixing_matrix(
+                            slab, umm, clamp_nonnegative=True, channel_axis=0,
+                            output_dtype=np.float32, backend=apply_backend, device=device,
+                        )
+                        for c in range(n_channels):
+                            m = float(np.max(unm_slab[c]))
+                            if m > out_ch_max[c]:
+                                out_ch_max[c] = m
+                        pbar.update(z1 - z0)
 
         in_memory_out = (
             np.empty(reader.shape, dtype=out_np_dtype) if return_unmixed else None
@@ -1084,20 +1109,27 @@ def unmix_volume(
                 if in_memory_out is not None:
                     in_memory_out[...] = unm_typed
             else:
-                for z0 in range(0, spatial_shape[0], eff_chunk_z):
-                    z1 = min(z0 + eff_chunk_z, spatial_shape[0])
-                    slab = reader.read_slab(z0, z1).astype(np.float64, copy=False)
-                    for c in range(n_channels):
-                        slab[c] = np.maximum((slab[c] / scales[c]) - bg_levels[c], 0.0)
-                    unm_f = apply_unmixing_matrix(
-                        slab, umm, clamp_nonnegative=True, channel_axis=0,
-                        output_dtype=np.float32, backend=apply_backend, device=device,
-                    )
-                    unm_typed = _scale_slab_for_output(unm_f, out_np_dtype, out_ch_max)
-                    if writer is not None:
-                        writer.write_slab(unm_typed, z0, z1)
-                    if in_memory_out is not None:
-                        in_memory_out[:, z0:z1, :, :] = unm_typed
+                with make_progress(
+                    spatial_shape[0],
+                    desc="Pass 3/3: Unmixing & writing",
+                    enabled=show_progress,
+                    unit="slice",
+                ) as pbar:
+                    for z0 in range(0, spatial_shape[0], eff_chunk_z):
+                        z1 = min(z0 + eff_chunk_z, spatial_shape[0])
+                        slab = reader.read_slab(z0, z1).astype(np.float64, copy=False)
+                        for c in range(n_channels):
+                            slab[c] = np.maximum((slab[c] / scales[c]) - bg_levels[c], 0.0)
+                        unm_f = apply_unmixing_matrix(
+                            slab, umm, clamp_nonnegative=True, channel_axis=0,
+                            output_dtype=np.float32, backend=apply_backend, device=device,
+                        )
+                        unm_typed = _scale_slab_for_output(unm_f, out_np_dtype, out_ch_max)
+                        if writer is not None:
+                            writer.write_slab(unm_typed, z0, z1)
+                        if in_memory_out is not None:
+                            in_memory_out[:, z0:z1, :, :] = unm_typed
+                        pbar.update(z1 - z0)
         finally:
             if writer is not None:
                 writer.close()

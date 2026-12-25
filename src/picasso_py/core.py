@@ -36,6 +36,7 @@ from .metrics import (
     precompute_mi_reference,
     resolve_bin_factors,
 )
+from ._progress import make_progress
 from .preprocessing import (
     move_channel_axis_to_first,
     per_channel_norm,
@@ -248,6 +249,7 @@ def picasso_unmix(
     output_dtype: np.dtype | type = np.float32,
     callback: IterationCallback | None = None,
     verbose: bool = False,
+    progress: bool | None = None,
     backend: BackendName = "numpy",
     device: str = "auto",
     lazy_binning: bool = True,
@@ -299,7 +301,10 @@ def picasso_unmix(
     callback:
         Optional per-iteration callback ``(it, monitor_image_ch_first, c_umm)``.
     verbose:
-        If ``True``, print iteration progress to stdout.
+        If ``True``, display a live progress bar with per-iteration
+        ``max_alpha`` and off-diagonal mutual information.
+    progress:
+        Explicitly enable or disable the progress bar (defaults to ``verbose``).
     backend:
         Execution backend: ``"numpy"`` (default, exact Nelder-Mead CPU),
         ``"torch"`` (PyTorch CUDA/CPU batched histogram-MI), ``"mine"``
@@ -361,6 +366,7 @@ def picasso_unmix(
 
     active_pairs = _validate_pairs(pairs, n_channels)
     resolved_backend = resolve_backend(backend, device=device)
+    show_progress = verbose if progress is None else bool(progress)
 
     if resolved_backend == "torch":
         from .torch_backend import picasso_unmix_torch
@@ -382,7 +388,7 @@ def picasso_unmix(
             track_mi=track_mi,
             output_dtype=output_dtype,
             callback=callback,
-            verbose=verbose,
+            verbose=show_progress,
             device=device,
             lazy_binning=lazy_binning,
         )
@@ -401,7 +407,7 @@ def picasso_unmix(
             active_pairs=active_pairs,
             track_mi=track_mi,
             output_dtype=output_dtype,
-            verbose=verbose,
+            verbose=show_progress,
             device=device,
             mine_kwargs=mine_kwargs,
         )
@@ -427,84 +433,95 @@ def picasso_unmix(
 
     converged = False
     completed_iters = 0
+    off_diag_mask = ~np.eye(n_channels, dtype=bool)
 
-    for it in range(max_iter):
-        if verbose:
-            print(f"{it + 1} | {max_iter}th iteration is running...")
-
-        if use_lazy and b_checkpoint is not None:
-            v_binned_flat = block_umm @ b_checkpoint
-        else:
-            v_binned_flat = pixel_bin(v, factors).reshape(n_channels, -1)
-
-        refs = [precompute_mi_reference(v_binned_flat[c], q_n=q_n) for c in range(n_channels)]
-
-        if pairwise_mi_hist is not None:
-            pairwise_mi_hist[it] = _compute_pairwise_mi_from_refs(
-                v_binned_flat, refs, q_n=q_n
-            )
-
-        alpha_matrix = np.zeros((n_channels, n_channels), dtype=np.float64)
-        for sink_idx, source_idx in active_pairs:
-            alpha = _estimate_alpha_from_binned(
-                v_binned_flat[sink_idx],
-                v_binned_flat[source_idx],
-                refs[source_idx],
-                q_n=q_n,
-                alpha_bounds=alpha_bounds,
-                negativity_threshold=negativity_threshold,
-                negativity_damping=negativity_damping,
-            )
-            alpha_matrix[sink_idx, source_idx] = -alpha
-
-        c_umm = identity + step_size * alpha_matrix
-        umm = c_umm @ umm
-
-        is_clamp_step = clamp_interval is not None and (it % clamp_interval == 0)
-
-        if use_lazy and b_checkpoint is not None:
-            block_umm = c_umm @ block_umm
-            if is_clamp_step:
-                v = (block_umm @ v.reshape(n_channels, -1)).reshape(n_channels, *spatial_shape)
-                for c in range(n_channels):
-                    neg_ratios_hist[it, c] = negativity_ratio(v[c])
-                np.maximum(v, 0.0, out=v)
-                block_umm = identity.copy()
-                b_checkpoint = pixel_bin(v, factors).reshape(n_channels, -1)
+    with make_progress(
+        max_iter,
+        desc=f"PICASSO (numpy, {n_channels}ch)",
+        enabled=show_progress,
+        unit="it",
+    ) as pbar:
+        for it in range(max_iter):
+            if use_lazy and b_checkpoint is not None:
+                v_binned_flat = block_umm @ b_checkpoint
             else:
-                v_bin_next = block_umm @ b_checkpoint
-                for c in range(n_channels):
-                    neg_ratios_hist[it, c] = negativity_ratio(v_bin_next[c])
-        else:
-            if update_mode == "simultaneous":
-                v = (c_umm @ v.reshape(n_channels, -1)).reshape(n_channels, *spatial_shape)
+                v_binned_flat = pixel_bin(v, factors).reshape(n_channels, -1)
+
+            refs = [precompute_mi_reference(v_binned_flat[c], q_n=q_n) for c in range(n_channels)]
+
+            if pairwise_mi_hist is not None:
+                pairwise_mi_hist[it] = _compute_pairwise_mi_from_refs(
+                    v_binned_flat, refs, q_n=q_n
+                )
+
+            alpha_matrix = np.zeros((n_channels, n_channels), dtype=np.float64)
+            for sink_idx, source_idx in active_pairs:
+                alpha = _estimate_alpha_from_binned(
+                    v_binned_flat[sink_idx],
+                    v_binned_flat[source_idx],
+                    refs[source_idx],
+                    q_n=q_n,
+                    alpha_bounds=alpha_bounds,
+                    negativity_threshold=negativity_threshold,
+                    negativity_damping=negativity_damping,
+                )
+                alpha_matrix[sink_idx, source_idx] = -alpha
+
+            c_umm = identity + step_size * alpha_matrix
+            umm = c_umm @ umm
+
+            is_clamp_step = clamp_interval is not None and (it % clamp_interval == 0)
+
+            if use_lazy and b_checkpoint is not None:
+                block_umm = c_umm @ block_umm
+                if is_clamp_step:
+                    v = (block_umm @ v.reshape(n_channels, -1)).reshape(n_channels, *spatial_shape)
+                    for c in range(n_channels):
+                        neg_ratios_hist[it, c] = negativity_ratio(v[c])
+                    np.maximum(v, 0.0, out=v)
+                    block_umm = identity.copy()
+                    b_checkpoint = pixel_bin(v, factors).reshape(n_channels, -1)
+                else:
+                    v_bin_next = block_umm @ b_checkpoint
+                    for c in range(n_channels):
+                        neg_ratios_hist[it, c] = negativity_ratio(v_bin_next[c])
             else:
-                for i in range(n_channels):
-                    acc = np.zeros(spatial_shape, dtype=np.float64)
-                    for j in range(n_channels):
-                        acc += c_umm[i, j] * v[j]
-                    v[i] = acc
+                if update_mode == "simultaneous":
+                    v = (c_umm @ v.reshape(n_channels, -1)).reshape(n_channels, *spatial_shape)
+                else:
+                    for i in range(n_channels):
+                        acc = np.zeros(spatial_shape, dtype=np.float64)
+                        for j in range(n_channels):
+                            acc += c_umm[i, j] * v[j]
+                        v[i] = acc
 
-            if callback is not None:
-                monitor_image = per_channel_norm(v, channel_axis=0)
-                for c in range(n_channels):
-                    neg_ratios_hist[it, c] = negativity_ratio(monitor_image[c])
-                callback(it, monitor_image, c_umm)
-            else:
-                for c in range(n_channels):
-                    neg_ratios_hist[it, c] = negativity_ratio(v[c])
+                if callback is not None:
+                    monitor_image = per_channel_norm(v, channel_axis=0)
+                    for c in range(n_channels):
+                        neg_ratios_hist[it, c] = negativity_ratio(monitor_image[c])
+                    callback(it, monitor_image, c_umm)
+                else:
+                    for c in range(n_channels):
+                        neg_ratios_hist[it, c] = negativity_ratio(v[c])
 
-            if is_clamp_step:
-                np.maximum(v, 0.0, out=v)
+                if is_clamp_step:
+                    np.maximum(v, 0.0, out=v)
 
-        step_matrices[it] = c_umm
-        cur_max_alpha = float(np.max(np.abs(alpha_matrix)))
-        max_alpha_hist[it] = cur_max_alpha
-        completed_iters = it + 1
+            step_matrices[it] = c_umm
+            cur_max_alpha = float(np.max(np.abs(alpha_matrix)))
+            max_alpha_hist[it] = cur_max_alpha
+            completed_iters = it + 1
 
-        if tol is not None and cur_max_alpha < tol:
-            converged = True
-            break
+            if show_progress:
+                postfix: dict[str, Any] = {"max_alpha": cur_max_alpha}
+                if pairwise_mi_hist is not None:
+                    postfix["MI"] = float(pairwise_mi_hist[it][off_diag_mask].mean())
+                pbar.set_postfix(postfix)
+                pbar.update(1)
+
+            if tol is not None and cur_max_alpha < tol:
+                converged = True
+                break
 
     # Final materialization & non-negativity enforcement
     if use_lazy:
@@ -548,11 +565,14 @@ def apply_unmixing_matrix(
     backend: Literal["auto", "numpy", "torch"] = "numpy",
     device: str = "auto",
     chunk_voxels: int = 4_194_304,
+    verbose: bool = False,
+    progress: bool | None = None,
 ) -> np.ndarray:
     """Apply a pre-estimated ``(N, N)`` unmixing matrix to a 2D image or 3D volume.
 
     Supports both CPU NumPy and chunked GPU PyTorch execution.
     """
+    show_progress = verbose if progress is None else bool(progress)
     resolved = resolve_backend(backend, device=device)
     if resolved == "torch":
         from .torch_backend import apply_unmixing_matrix_torch
@@ -565,6 +585,7 @@ def apply_unmixing_matrix(
             output_dtype=output_dtype,
             device=device,
             chunk_voxels=chunk_voxels,
+            verbose=show_progress,
         )
 
     ch_first, norm_axis = move_channel_axis_to_first(
@@ -572,17 +593,6 @@ def apply_unmixing_matrix(
     )
     n_channels = ch_first.shape[0]
     spatial_shape = ch_first.shape[1:]
-
-    if n_channels > 64:
-        warnings.warn(
-            f"picasso_unmix detected {n_channels} channels along channel_axis={channel_axis} "
-            f"(input shape={np.asarray(image).shape}). PICASSO computes pairwise MI across "
-            f"N*(N-1) = {n_channels * (n_channels - 1):,} channel pairs per iteration. "
-            f"If this is a channel-first array or a 3D Z-stack whose Z-slices were placed on "
-            f"axis {channel_axis}, pass the correct channel_axis or reshape to (Z, H, W, C) / (C, Z, H, W).",
-            UserWarning,
-            stacklevel=2,
-        )
     umm = np.asarray(unmixing_matrix, dtype=np.float64)
     if umm.shape != (n_channels, n_channels):
         raise ValueError(
@@ -594,12 +604,20 @@ def apply_unmixing_matrix(
     flat_in = np.ascontiguousarray(ch_first).reshape(n_channels, n_voxels)
     flat_out = np.empty((n_channels, n_voxels), dtype=output_dtype)
 
-    for start in range(0, n_voxels, chunk_voxels):
-        end = min(start + chunk_voxels, n_voxels)
-        chunk = flat_in[:, start:end].astype(np.float64, copy=False)
-        res = umm @ chunk
-        if clamp_nonnegative:
-            np.maximum(res, 0.0, out=res)
-        flat_out[:, start:end] = res.astype(output_dtype, copy=False)
+    n_chunks = (n_voxels + chunk_voxels - 1) // chunk_voxels
+    with make_progress(
+        n_chunks,
+        desc="Applying UMM (numpy)",
+        enabled=show_progress,
+        unit="chunk",
+    ) as pbar:
+        for start in range(0, n_voxels, chunk_voxels):
+            end = min(start + chunk_voxels, n_voxels)
+            chunk = flat_in[:, start:end].astype(np.float64, copy=False)
+            res = umm @ chunk
+            if clamp_nonnegative:
+                np.maximum(res, 0.0, out=res)
+            flat_out[:, start:end] = res.astype(output_dtype, copy=False)
+            pbar.update(1)
 
     return restore_channel_axis(flat_out.reshape(n_channels, *spatial_shape), norm_axis)

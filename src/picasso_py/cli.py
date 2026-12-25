@@ -180,7 +180,13 @@ def build_parser() -> argparse.ArgumentParser:
         "-v",
         "--verbose",
         action="store_true",
-        help="Print per-iteration progress.",
+        help="Show live progress bars and detailed status output.",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress progress bars.",
     )
     parser.add_argument(
         "--version",
@@ -202,6 +208,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else input_path.with_name(f"{input_path.stem}_unmixed{input_path.suffix}")
     )
     clamp_interval = None if args.clamp_interval <= 0 else args.clamp_interval
+    show_progress = not args.quiet
     fmt = detect_volume_format(input_path)
     resolved = resolve_backend(args.backend, device=args.device)
 
@@ -235,7 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=args.device,
             output_dtype=out_dtype,
             return_unmixed=False,
-            verbose=args.verbose,
+            verbose=show_progress,
         )
         n_channels = result.unmixing_matrix.shape[0]
         saved_path = output_path
@@ -259,7 +266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tol=args.tol,
             channel_axis=-1,
             track_mi=True,
-            verbose=args.verbose,
+            verbose=show_progress,
             backend=args.backend,
             device=args.device,
         )
